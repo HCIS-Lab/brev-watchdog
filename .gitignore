@@ -1,3 +1,14 @@
 __pycache__/
 *.pyc
 .venv/
+watchdog_state.json
+watchdog_state.corrupt
+config.toml
+watchdog.db
+watchdog.db-wal
+watchdog.db-shm
+.env
+watchdog.*.db
+watchdog.*.db-wal
+watchdog.*.db-shm
+watchdog_state.*.json

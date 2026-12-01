@@ -12,6 +12,9 @@ A standalone script that watches the running instances of one or more NVIDIA Bre
 - [Example output](#example-output)
 - [Idle rule](#idle-rule)
 - [Config reference](#config-reference)
+- [Enforcement (deletes instances)](#enforcement-deletes-instances)
+- [Usage history (SQLite)](#usage-history-sqlite)
+- [Daily credits report](#daily-credits-report)
 - [Alert adapters](#alert-adapters)
 - [Estimated cost](#estimated-cost)
 - [Known limitations](#known-limitations)
@@ -87,9 +90,12 @@ uv run watchdog.py -c config.toml [--once] [--dry-run] [-v]
 
 | Flag | Meaning |
 | --- | --- |
+| `-o`, `--org` | Org name or ID to monitor (repeatable). Overrides `orgs` in the config. |
 | `-c`, `--config` | Path to the TOML config (default `config.toml`). A missing file falls back to defaults with a warning. |
 | `--once` | Poll a single time, print the tables, exit. |
-| `--dry-run` | Collect and display metrics but never track idleness or send alarms. |
+| `-p`, `--profile NAME` | Use the API key `BREV_API_KEY_<NAME>` (env or `.env`). Default: `$BREV_PROFILE`, else `BREV_API_KEY`. Switches org, since each key is scoped to one org. Ignores the config's `orgs` unless `-o` is given, and uses its own state/history files (`watchdog_state.<name>.json`, `watchdog.<name>.db`). |
+| `--report-now` | Send the credits report right after the first poll. With `--dry-run` it is printed instead of sent. |
+| `--dry-run` | Collect and display metrics but never track idleness, send alarms, delete anything or save the ledger. Enforcement only logs `would delete`. |
 | `-v`, `--verbose` | Debug logging. |
 
 ## Example output
@@ -192,7 +198,8 @@ Top-level keys (defaults from `DEFAULTS` in `watchdog.py`):
 | `probe_seconds` | `1` | Sampling window per poll; CPU/GPU metrics are peaks over it. |
 | `exec_timeout_seconds` | `60` | Timeout for brev/SSH calls. Raised to `probe_seconds + 30` if it is within 10s of `probe_seconds`. |
 | `ssh_key` | `~/.ssh/id_ed25519` | Private key used for direct SSH when the instance's host/port/user are known from the REST API. If direct SSH is not possible or fails, `brev exec` is tried as a fallback. |
-| `api_base` | `https://brevapi.us-west-2-prod.control-plane.brev.dev` | Brev REST base URL used for enrichment. Set to empty to disable. |
+| `api_key` | unset | Brev API key (`bak-...`). Prefer `BREV_API_KEY` in a `.env` file (see [API key](#api-key)) over config. |
+| `api_base` | `brevapi2…`, then `brevapi…` (`*.us-west-2-prod.control-plane.brev.dev`) | Brev REST base URL(s): a string or a list, tried in order; the first that answers wins and is preferred afterwards (404/5xx/network errors fall through). Both hosts route `/usage`; `brevapi2` is what the web console uses. Empty = disable. |
 | `max_parallel` | `4` | Instances probed concurrently. |
 | `ignore` | `[]` | Instance names that are never alarmed (they are also not probed or listed). |
 
@@ -205,11 +212,79 @@ Top-level keys (defaults from `DEFAULTS` in `watchdog.py`):
 | `cpu_percent_below` | `5.0` | Peak CPU must be below this. |
 | `ram_percent_below` | unset | Peak RAM used must be below this. Unset means not checked. |
 | `gpu_util_percent_below` | `5.0` | Max GPU utilization across GPUs must be below this. Skipped on CPU-only instances. |
+| `kill_after_minutes` | unset | Idle warn-then-delete (see [Enforcement](#enforcement-deletes-instances)). Needs `enforce = true`. |
 | `gpu_mem_percent_below` | `None` | Max GPU memory used percentage must be below this. Unset means not checked. Skipped on CPU-only instances. |
 
 `[alerts.<name>]` tables: each needs `type` (`log`, `webhook`, `command`) and may set `enabled = false`. Default is a single `[alerts.log]`. See below.
 
 Note that `config.toml` overrides these defaults (for example `interval_seconds = 60`, `probe_seconds = 15`, `idle_minutes = 5`, `cpu_percent_below = 15.0`, `gpu_mem_percent_below = 5.0`), so check it before relying on the values above.
+
+## Enforcement (deletes instances)
+
+**Destructive and off by default.** Set `enforce = true` to let the watchdog run `brev delete -o <org> <id>`. Deletion is irreversible and removes the instance's volumes. `--dry-run` never deletes; with `enforce = false` it only logs/shows `would delete`.
+
+Three rules. Rules 1 and 2 are checked every poll before probing; rule 3 runs on idle instances. Killed instances are also reported through the alert adapters (`kind = "enforce"` in the `command` adapter JSON).
+
+1. **Credit budget per account** (`[credits]`). Account = instance creator. Spend per instance = Brev's **billed** usage (compute + storage, from the org `/usage` API, which includes deleted instances); this is the source of truth per user. The estimated compute $ (price x age, see [Estimated cost](#estimated-cost)) is used only for a running instance that billing does not list yet, or for all instances if the billing call fails (a warning is logged), summed over the account's instances. A persistent ledger (`state_file`, default `watchdog_state.json` next to the config, gitignored) keeps the highest value seen per instance. Billed users whose id cannot be resolved to an email are skipped with a warning. When an account's total reaches its limit, all its running instances are deleted, and so is anything it launches afterwards. It is a lifetime budget; to reset an account, remove its entry from the ledger file.
+2. **Designated launchable** (`[launchable]`). Running instances whose launchable id is not in `ids` are deleted. Instances younger than `grace_minutes` are not judged.
+3. **Idle instances** (`idle.kill_after_minutes`). The normal idle alarm becomes a warning to all alert channels (e.g. Discord): *"idle for 5 min ... It will be DELETED in 10 min unless it becomes active again."* If the instance stays idle for `kill_after_minutes` after the warning, it is deleted and a result message is sent. Any non-idle poll cancels the countdown. Unreachable instances (`BLIND`) are never deleted by this rule. The Alarms panel shows `deleted in ~Nm`. With `enforce = false` (or `--dry-run`) the alarm keeps the plain "Check and close it" text and nothing is deleted. Total time to deletion is `idle_minutes + kill_after_minutes`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enforce` | `false` | Master switch for deletion. |
+| `credits.default_max_usd` | unset | Budget for every account without its own entry. Unset = unlimited. |
+| `credits.accounts` | `{}` | Per-account limits, e.g. `"alice@example.com" = 50.0`. |
+| `credits.use_billing` | `true` | Use billed usage per user as the source of truth. If the call fails, estimates alone are used for that poll. |
+| `credits.billing_since` | `2020-01-01T00:00:00Z` | Start of the billed window (budget is lifetime). |
+| `credits.exempt` | `[]` | Accounts never deleted (any rule). Instance names in `ignore` are also never deleted. |
+| `credits.state_file` | `watchdog_state.json` | Spend ledger. |
+| `launchable.ids` | `[]` | Allowed launchable id(s). Empty = rule off. |
+| `launchable.fields` | see `DEFAULTS` | Instance JSON keys that may hold the launchable id; first one present is used. |
+| `launchable.grace_minutes` | `10` | Minimum instance age before the launchable rule applies. |
+
+Fail-safe behavior: nothing is deleted when listing any org failed that poll, when no creator or cost is known (budget rule), or when none of `launchable.fields` exists in the instance data (launchable rule; logged at `-v`). A failed delete is retried next poll; a successful one is not re-issued for 15 minutes.
+
+> **Unverified:** the Brev field that carries an instance's launchable id was not confirmed against the live API. Before enabling, run `uv run watchdog.py --once --dry-run -v`, look at the instance keys, and set `launchable.fields` accordingly. Budgets inherit the cost caveats below (restarted instances overstate spend; storage and egress are not counted).
+
+## Usage history (SQLite)
+
+`[history]` (on by default) appends to `watchdog.db` (next to the config, gitignored, WAL mode) after every poll. Not written with `--dry-run`; a DB error is logged and never stops polling. Rows older than `retention_days` (default 90, 0 = forever) are pruned.
+
+| Table | Columns |
+| --- | --- |
+| `samples` (one row per instance per poll) | `ts` (unix UTC), `org`, `instance_id`, `instance`, `creator`, `machine`, `status` (`active`/`idle`/`alarm`/`no_metrics`), `cpu_percent`, `ram_percent`, `disk_percent`, `gpu_util_percent`, `gpu_mem_percent`, `est_cost_usd`, `error`. Metrics are NULL for `no_metrics`. |
+| `account_spend` (one row per account per poll) | `ts`, `account`, `spent_usd` (ledger total), `limit_usd` (NULL = unlimited) |
+
+```bash
+sqlite3 watchdog.db "select datetime(ts,'unixepoch'), instance, cpu_percent, gpu_util_percent from samples where instance='train-a100' order by ts desc limit 10"
+```
+
+The enforcement ledger stays in `watchdog_state.json`; SQLite is for history and analysis only.
+
+## Daily credits report
+
+`[report]` sends one message per day with the credits left per account, through the alert adapters (all of them, or only those in `channels`). Credits left = account limit (`[credits]`) minus ledger spend. Accounts without a limit (or exempt) show spend only. Lines are sorted least-left first; `{flag}` is `LOW` from `low_percent` used and `OVER BUDGET` at 100%.
+
+Sent at `time` (host-local `HH:MM`) once per day; the date is kept in the ledger, so restarts do not resend, and a watchdog started after `time` sends right away. If no channel delivers, it retries next poll. Never sent with `--dry-run`. Text is cut at 1900 characters (Discord limit).
+
+Templates are `str.format` strings in the config (checked at startup):
+
+| Key | Placeholders | Default |
+| --- | --- | --- |
+| `template` | `{date}` `{lines}` | `**Nvidia Brev credits left** ({date})\n{lines}` |
+| `line_template` | `{account}` `{spent}` `{limit}` `{left}` `{percent_used}` `{flag}` | `{flag}{account}: ${left:,.2f} left of ${limit:,.2f} (spent ${spent:,.2f}, {percent_used:.0f}%)` |
+| `unlimited_line_template` | `{account}` `{spent}` | `{account}: spent ${spent:,.2f} (no limit)` |
+
+Example Discord message:
+
+```text
+**Nvidia Brev credits left** (2026-11-30)
+🚨 OVER BUDGET zed@example.com: $0.00 left of $10.00 (spent $11.00, 110%)
+⚠ LOW bob@example.com: $15.00 left of $100.00 (spent $85.00, 85%)
+alice@example.com: $37.50 left of $50.00 (spent $12.50, 25%)
+```
+
+The numbers are only as good as the ledger: they track estimated compute cost of instances the watchdog has seen, not Brev invoices.
 
 ## Alert adapters
 
@@ -262,7 +337,17 @@ The "Est. $" column is **compute only**: the instance type's hourly base price m
 
 - `api_base` points at an **undocumented endpoint** used by the `brev` CLI and may change without notice. If enrichment fails, a warning is logged and creator/age/cost show as `n/a`.
 - The API token is read from `~/.brev/credentials.json` (written by `brev login`). On a 401 the script runs a `brev` command to trigger a token refresh and retries once.
-- **Alarm only**: there is no auto-stop or auto-delete.
-- **State is in memory**: restarting the watchdog resets all idle timers.
+- **Alarm only unless `enforce = true`**: nothing is stopped or deleted; with `enforce = true` the enforcement rules delete (idle instances only if `kill_after_minutes` is set).
+- **Idle timers are in memory**: restarting the watchdog resets them (spend ledger and history persist).
 - Stats require Linux with `/proc` and a POSIX `sh` on the instance.
 - Monitoring coverage depends entirely on SSH access (see the SSH section); instances without it are `BLIND`.
+
+## API key
+
+Set `BREV_API_KEY=bak-...` (or one `BREV_API_KEY_<NAME>` per org and pick with `--profile NAME` / `BREV_PROFILE`; environment or a `.env` file next to the config / in the working directory; `.env` is gitignored, see `.env.example`; real environment variables win). With a key the watchdog:
+
+- exports it so every `brev` subprocess (`ls`, `exec`, `delete`) authenticates with it, no `brev login` needed;
+- sends it as the Bearer token for REST calls (creator, billed usage per user, balance);
+- derives the org from the key (`GET /api/organizations`). The CLI rejects `--org` and `brev ls orgs` under key auth, so `orgs` in the config only filters the key's orgs.
+
+Without a key the token from `brev login` is used (short-lived).

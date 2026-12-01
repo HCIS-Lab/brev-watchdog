@@ -20,9 +20,51 @@ exec_timeout_seconds = 60
 max_parallel = 4
 ignore = []                     # instance names that must never alarm
 
+# Brev REST access (creator, billed usage per user). Preferred: export BREV_API_KEY=bak-...
+# (long-lived; otherwise the short-lived token from `brev login` is used). Avoid putting the key here.
+# api_key = ""
+# api_base = ["https://brevapi2.us-west-2-prod.control-plane.brev.dev", "https://brevapi.us-west-2-prod.control-plane.brev.dev"]
+
+# Enforcement: DELETES instances. Off unless enforce = true; --dry-run never deletes.
+enforce = false
+
+[credits]                       # per-account budget: billed usage per user (Brev /usage) + estimate (price x age) for running instances
+# default_max_usd = 100.0       # every account, unless overridden below; unset = unlimited
+# exempt = ["admin@example.com"]
+# use_billing = true            # fold Brev's billed compute+storage per user into the ledger
+# billing_since = "2020-01-01T00:00:00Z"   # start of the billed window
+# state_file = "watchdog_state.json"   # ledger; delete an account's entry to reset it
+# [credits.accounts]
+# "alice@example.com" = 50.0
+
+[history]                       # usage data in SQLite (not written with --dry-run)
+enabled = true
+# db_file = "watchdog.db"       # relative to this file
+# retention_days = 90           # 0 = keep forever
+
+[report]                        # daily "credits left per account" message
+enabled = false
+# time = "09:00"                # host-local, once per day
+# channels = ["discord"]        # empty = every enabled [alerts.*]
+# low_percent = 80              # {flag} = LOW from this % used, OVER BUDGET at 100%
+# Templates (str.format). Placeholders:
+#   template:                {date} {lines}
+#   line_template:           {account} {spent} {limit} {left} {percent_used} {flag}
+#   unlimited_line_template: {account} {spent}
+# template = "**Nvidia Brev credits left** ({date})\n{lines}"
+# line_template = "{flag}{account}: ${left:,.2f} left of ${limit:,.2f} (spent ${spent:,.2f}, {percent_used:.0f}%)"
+# unlimited_line_template = "{account}: spent ${spent:,.2f} (no limit)"
+
+[launchable]                    # delete instances not created from this launchable
+# ids = ["<launchable-id>"]     # empty = check off
+# grace_minutes = 10
+# fields = ["launchableId"]     # instance JSON key holding the launchable id (check with -v)
+
 [idle]
 idle_minutes = 5                # quiet this long -> alarm
 realert_minutes = 30            # repeat reminder while still idle
+kill_after_minutes = 10         # the alarm is a warning; still idle this long after it -> instance DELETED
+                                # (only with enforce = true; exempt accounts and `ignore`d names are spared)
 
 # Thresholds apply to the PEAK in each probe window (metric < value = quiet).
 # All enabled checks must pass. Comment out a line to disable it.
@@ -43,6 +85,11 @@ type = "log"
 # type = "webhook"
 # url = "https://hooks.slack.com/services/XXX"
 # payload_key = "text"
+
+# [alerts.discord]
+# type = "webhook"
+# url = "https://discord.com/api/webhooks/ID/TOKEN"
+# payload_key = "content"       # Discord expects "content"
 
 # [alerts.notify]
 # type = "command"
