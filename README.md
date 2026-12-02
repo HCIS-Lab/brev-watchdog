@@ -238,7 +238,8 @@ Three rules. Rules 1 and 2 are checked every poll before probing; rule 3 runs on
 | `profiles.<name>.credits` | `{}` | Overrides of `[credits]` keys when running with `--profile <name>`, e.g. `[profiles.hcis.credits]` `per_instance_max_usd = 50.0`. |
 | `credits.use_billing` | `true` | Use billed usage per user as the source of truth. If the call fails, estimates alone are used for that poll. |
 | `credits.billing_since` | `2020-01-01T00:00:00Z` | Start of the billed window (budget is lifetime). |
-| `credits.exempt` | `[]` | Accounts never deleted (any rule). Instance names in `ignore` are also never deleted. |
+| `report.hide_exempt` | `false` | Leave `credits.exempt` accounts out of the daily report. |
+| `credits.exempt` | `[]` | Accounts never deleted (any rule, including the per-instance cap). Instance names in `ignore` are also never deleted. |
 | `credits.state_file` | `watchdog_state.json` | Spend ledger. |
 | `launchable.ids` | `[]` | Allowed launchable id(s). Empty = rule off. |
 | `launchable.fields` | see `DEFAULTS` | Instance JSON keys that may hold the launchable id; first one present is used. |

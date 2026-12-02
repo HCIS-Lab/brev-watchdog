@@ -51,6 +51,7 @@ enabled = true
 enabled = false
 # time = "09:00"                # host-local, once per day
 # channels = ["discord"]        # empty = every enabled [alerts.*]
+# hide_exempt = false          # true = leave credits.exempt accounts out of the report
 # low_percent = 80              # {flag} = LOW from this % used, OVER BUDGET at 100%
 # Templates (str.format). Placeholders:
 #   template:                {date} {lines}

@@ -98,6 +98,7 @@ DEFAULTS = {
         "enabled": False,
         "time": "09:00",  # host-local HH:MM; sent once per day (late start = sent right away)
         "channels": [],  # [alerts.<name>] to use; empty = all enabled channels
+        "hide_exempt": False,  # leave credits.exempt accounts out of the report
         "low_percent": 80,  # {flag} = LOW at/above this % used, OVER at/above 100%
         # {date} {lines}
         "template": "## \N{CREDIT CARD} Nvidia Brev credits left\n-# {date}\n{lines}",
@@ -1014,6 +1015,8 @@ def build_report(cfg: dict, ledger: Ledger) -> str:
     r, c = cfg["report"], cfg["credits"]
     rows: list[tuple[float, str]] = []  # (credits left, line); least left first
     for acct in set(ledger.data) | set(c["accounts"]):
+        if r["hide_exempt"] and acct in c["exempt"]:
+            continue
         spent = ledger.total(acct)
         limit = account_limit(cfg, acct)
         if limit is None:
@@ -1461,7 +1464,8 @@ def main() -> int:
             log.error("profile %r: %s is not set (env or .env)", profile, var)
             return 2
         log.info("profile: %s", profile)
-        cfg["credits"].update((cfg["profiles"].get(profile) or {}).get("credits", {}))
+        over = {k.lower(): v for k, v in cfg["profiles"].items()}.get(profile.lower()) or {}
+        cfg["credits"].update(over.get("credits", {}))  # profile names match case-insensitively
         if not args.org:
             cfg["orgs"] = []  # the profile's key fixes the org; the config's `orgs` belongs to another key
     else:
