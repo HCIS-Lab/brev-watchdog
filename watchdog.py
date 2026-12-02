@@ -80,6 +80,7 @@ DEFAULTS = {
     "credits": {
         "default_max_usd": None,  # per-account lifetime budget (est. compute $); None = unlimited
         "accounts": {},  # "user@example.com" = 50.0  (overrides default_max_usd)
+        "per_instance_max_usd": None,  # cap on each single instance's spend (billed/estimated); None = off
         "use_billing": True,  # fold Brev's billed usage per user (/usage) into the ledger
         "billing_since": "2020-01-01T00:00:00Z",  # start of the billed window (budget is lifetime)
         "exempt": [],  # accounts never deleted
@@ -99,12 +100,14 @@ DEFAULTS = {
         "channels": [],  # [alerts.<name>] to use; empty = all enabled channels
         "low_percent": 80,  # {flag} = LOW at/above this % used, OVER at/above 100%
         # {date} {lines}
-        "template": "**Nvidia Brev credits left** ({date})\n{lines}",
-        # {account} {spent} {limit} {left} {percent_used} {flag}
-        "line_template": "{flag}{account}: ${left:,.2f} left of ${limit:,.2f} (spent ${spent:,.2f}, {percent_used:.0f}%)",
+        "template": "## \N{CREDIT CARD} Nvidia Brev credits left\n-# {date}\n{lines}",
+        # {account} {spent} {limit} {left} {percent_used} {flag} {bar}
+        "line_template": "{flag}**{account}**\n> {bar} **{percent_used:.0f}%** \N{MIDDLE DOT} ${left:,.2f} left of ${limit:,.2f} \N{MIDDLE DOT} spent ${spent:,.2f}",
         # {account} {spent}   (accounts without a limit)
-        "unlimited_line_template": "{account}: spent ${spent:,.2f} (no limit)",
+        "unlimited_line_template": "**{account}**\n> spent ${spent:,.2f} \N{MIDDLE DOT} no limit",
     },
+    # Per-profile overrides, e.g. [profiles.hcis.credits] per_instance_max_usd = 50.0
+    "profiles": {},
     "launchable": {
         "ids": [],  # allowed launchable id(s); empty = launchable check off
         # instance JSON keys (brev ls + REST) that may carry the launchable id; first present wins
@@ -546,6 +549,29 @@ class Alert:
     message: str | None = None  # set for non-idle alerts (enforcement)
     kind: str = "idle"
     kill_in_minutes: float | None = None  # idle warning: deletion countdown
+    details: dict[str, str] = field(default_factory=dict)  # enforce: creator / reason / result
+
+    def markdown(self) -> str:
+        """Discord-style markdown version of text(); report messages are already markdown."""
+        org = f" \N{MIDDLE DOT} org `{self.org}`" if self.org else ""
+        if self.kind == "enforce" and self.details:
+            d = self.details
+            result = d.get("result", "")
+            icon, title = (("\N{WASTEBASKET}", "Instance deleted") if result == "deleted"
+                           else ("\N{CROSS MARK}", "Delete FAILED") if result.startswith("FAILED")
+                           else ("\N{LEFT-POINTING MAGNIFYING GLASS}", "Would delete (dry run)"))
+            return (f"### {icon} {title}\n**`{self.instance}`**{org}\n"
+                    f"> **Creator:** {d.get('creator') or 'unknown'}\n"
+                    f"> **Reason:** {d.get('reason', '')}\n"
+                    f"> **Result:** {result}")
+        if self.message or self.kind != "idle":
+            return self.text()
+        metrics = ", ".join(f"{k}={v}" for k, v in sorted(self.metrics.items()))
+        todo = (f"\N{HOURGLASS WITH FLOWING SAND} Will be **deleted in {self.kill_in_minutes:g} min** unless it becomes active again."
+                if self.kill_in_minutes is not None else "Check and close it.")
+        out = (f"### \N{WARNING SIGN} Idle Brev instance\n**`{self.instance}`**{org}\n"
+               f"> Idle for **{self.idle_minutes:.0f} min**, still running.\n> {todo}")
+        return out + (f"\n-# {metrics}" if metrics else "")
 
     def text(self) -> str:
         if self.message:
@@ -596,11 +622,12 @@ class LogAdapter(AlertAdapter):
 
 @register("webhook")
 class WebhookAdapter(AlertAdapter):
-    """POST JSON. `payload_key` (default "text") fits Slack/Mattermost/Teams-style hooks."""
+    """POST JSON. `payload_key` (default "text") fits Slack/Mattermost/Teams-style hooks.
+    `markdown = true` sends the formatted Discord-style version of the alert."""
 
     def send(self, alert: Alert) -> None:
         body = {
-            self.cfg.get("payload_key", "text"): alert.text(),
+            self.cfg.get("payload_key", "text"): alert.markdown() if self.cfg.get("markdown") else alert.text(),
         }
         req = urllib.request.Request(
             self.cfg["url"],
@@ -682,7 +709,8 @@ def notify_durable(adapters: list[AlertAdapter], alert: Alert, now: float, ledge
         except Exception as e:  # noqa: BLE001
             a.last_error = str(e)
             log.error("adapter %s failed: %s; will retry", a.name, e)
-            pending.append({"adapter": a.name, "message": text, "kind": alert.kind, "ts": now})
+            pending.append({"adapter": a.name, "message": text, "kind": alert.kind,
+                            "instance": alert.instance, "org": alert.org, "details": alert.details, "ts": now})
     del pending[:-PENDING_MAX]
     if len(pending) or not ok:
         ledger.save()
@@ -702,7 +730,8 @@ def flush_pending(adapters: list[AlertAdapter], ledger: "Ledger") -> None:
             log.warning("dropping undelivered notice for %s: %s", n["adapter"], n["message"][:80])
             continue
         try:
-            a.send(Alert("-", None, 0.0, {}, message=n["message"], kind=n["kind"]))
+            a.send(Alert(n.get("instance", "-"), n.get("org"), 0.0, {}, message=n["message"], kind=n["kind"],
+                         details=n.get("details", {})))
             a.last_sent, a.last_error = now, None
             a.sent_count += 1
             log.info("delivered queued notice to %s", a.name)
@@ -811,6 +840,7 @@ def enforce(cfg: dict, instances: list[Instance], adapters: list[AlertAdapter], 
             ledger.record(i.creator, i.ledger_key, i.credits_used)  # estimate only until billing reports it
     ledger.save()
     ui.usage = {a: ledger.total(a) for a in ledger.data}
+    ui.top_inst = {a: max(d.values(), default=0.0) for a, d in ledger.data.items()}
     ui.spend = {}
     keep: list[Instance] = []
     for i in instances:
@@ -823,6 +853,11 @@ def enforce(cfg: dict, instances: list[Instance], adapters: list[AlertAdapter], 
                 ui.spend[acct] = (spent, float(limit))
                 if spent >= limit:
                     reason = f"account {acct} spent ${spent:.2f}, limit ${float(limit):.2f}"
+            per_inst = ccfg.get("per_instance_max_usd")
+            if per_inst is not None and not reason:
+                inst_spent = ledger.data.get(acct, {}).get(i.ledger_key, 0.0)
+                if inst_spent >= float(per_inst):
+                    reason = f"instance {i.name} spent ${inst_spent:.2f}, per-instance limit ${float(per_inst):.2f}"
             reason = reason or launchable_violation(i, lcfg)
         elif not acct:
             reason = launchable_violation(i, lcfg)
@@ -862,7 +897,8 @@ def apply_kill(i: Instance, reason: str, live: bool, adapters: list[AlertAdapter
     del ui.kills[:-20]
     if live:
         msg = f"Brev instance '{i.name}' (org {i.org}, creator {i.creator}): {reason}. Delete result: {result}."
-        notify_durable(adapters, Alert(i.name, i.org, 0.0, {}, message=msg, kind="enforce"), now, ledger)
+        details = {"creator": i.creator or "", "reason": reason, "result": result}
+        notify_durable(adapters, Alert(i.name, i.org, 0.0, {}, message=msg, kind="enforce", details=details), now, ledger)
     return result
 
 
@@ -938,6 +974,11 @@ REPORT_MAX_CHARS = 1900  # Discord rejects > 2000
 REPORT_RETRY_MINUTES = 30  # wait this long after a failed daily-report delivery
 
 
+def progress_bar(pct: float, width: int = 10) -> str:
+    n = min(max(round(width * pct / 100), 0), width)
+    return "\N{FULL BLOCK}" * n + "\N{LIGHT SHADE}" * (width - n)
+
+
 def _fmt(tpl: str, **kw) -> str:
     try:
         return tpl.format(**kw)
@@ -960,7 +1001,7 @@ def validate_report(cfg: dict) -> None:
         raise SystemExit(f"report.time must be HH:MM, got {r['time']!r}")
     try:
         _fmt(r["template"], date="", lines="")
-        _fmt(r["line_template"], account="", spent=0.0, limit=0.0, left=0.0, percent_used=0.0, flag="")
+        _fmt(r["line_template"], account="", spent=0.0, limit=0.0, left=0.0, percent_used=0.0, flag="", bar="")
         _fmt(r["unlimited_line_template"], account="", spent=0.0)
     except ValueError as e:
         raise SystemExit(str(e))
@@ -976,14 +1017,27 @@ def build_report(cfg: dict, ledger: Ledger) -> str:
         spent = ledger.total(acct)
         limit = account_limit(cfg, acct)
         if limit is None:
-            rows.append((float("inf"), _fmt(r["unlimited_line_template"], account=acct, spent=spent)))
+            per_inst = c.get("per_instance_max_usd")
+            if per_inst is not None and acct not in c["exempt"]:
+                # no account total cap: show the highest instance against the per-instance cap
+                cap = float(per_inst)
+                top = max(ledger.data.get(acct, {}).values(), default=0.0)
+                pct = 100 * top / cap if cap > 0 else 100.0
+                flag = "\N{POLICE CARS REVOLVING LIGHT} OVER BUDGET " if pct >= 100 else \
+                       "\N{WARNING SIGN} LOW " if pct >= r["low_percent"] else ""
+                line = (f"{flag}**{acct}**\n> {progress_bar(pct)} **{pct:.0f}%** \N{MIDDLE DOT} top instance "
+                        f"${top:,.2f} of ${cap:,.2f} cap \N{MIDDLE DOT} total spent ${spent:,.2f}")
+                rows.append((max(cap - top, 0.0), line))
+                continue
+            line = _fmt(r["unlimited_line_template"], account=acct, spent=spent)
+            rows.append((float("inf"), line))
             continue
         left = max(limit - spent, 0.0)
         pct = 100 * spent / limit if limit > 0 else 100.0
         flag = "\N{POLICE CARS REVOLVING LIGHT} OVER BUDGET " if pct >= 100 else \
                "\N{WARNING SIGN} LOW " if pct >= r["low_percent"] else ""
         rows.append((left, _fmt(r["line_template"], account=acct, spent=spent, limit=limit,
-                                left=left, percent_used=pct, flag=flag)))
+                                left=left, percent_used=pct, flag=flag, bar=progress_bar(pct))))
     lines = "\n".join(line for _, line in sorted(rows)) or "no accounts tracked yet"
     text = _fmt(r["template"], date=datetime.now().strftime("%Y-%m-%d"), lines=lines).strip()
     if len(text) <= REPORT_MAX_CHARS:
@@ -1054,6 +1108,7 @@ class UI:
     balances: dict[str, float | None] = field(default_factory=dict)
     spend: dict[str, tuple[float, float]] = field(default_factory=dict)  # account -> (spent, limit)
     usage: dict[str, float] = field(default_factory=dict)  # account -> total spent (all ledger accounts)
+    top_inst: dict[str, float] = field(default_factory=dict)  # account -> highest single-instance spend
     kills: list[KillRecord] = field(default_factory=list)
     kill_times: dict[tuple, float] = field(default_factory=dict)
     report_now: bool = False
@@ -1265,7 +1320,16 @@ def usage_table(ui: UI, cfg: dict) -> Table:
         t.add_row(Text("no usage tracked yet", style="dim"))
     for acct in sorted(accts, key=lambda a: -ui.usage.get(a, 0.0)):
         spent, limit = ui.usage.get(acct, 0.0), account_limit(cfg, acct)
-        if limit is None:
+        per_inst = cfg["credits"].get("per_instance_max_usd")
+        if limit is None and per_inst is not None and acct not in cfg["credits"]["exempt"]:
+            # no account total cap, but each instance is capped: show the worst instance against it
+            per_inst = float(per_inst)
+            top = ui.top_inst.get(acct, 0.0)
+            p = 100 * top / per_inst if per_inst > 0 else 100.0
+            style = "bold red" if p >= 100 else "yellow" if p >= cfg["report"]["low_percent"] else "green"
+            lim = Text(f"{per_inst:,.2f}/inst")
+            left, pct = Text(f"{max(per_inst - top, 0):,.2f}", style=style), Text(f"{p:.0f}%", style=style)
+        elif limit is None:
             left, pct, style = NA, NA, "green"
             lim = Text("unlimited", style="dim")
         else:
@@ -1397,6 +1461,7 @@ def main() -> int:
             log.error("profile %r: %s is not set (env or .env)", profile, var)
             return 2
         log.info("profile: %s", profile)
+        cfg["credits"].update((cfg["profiles"].get(profile) or {}).get("credits", {}))
         if not args.org:
             cfg["orgs"] = []  # the profile's key fixes the org; the config's `orgs` belongs to another key
     else:

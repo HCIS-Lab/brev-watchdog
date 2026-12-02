@@ -34,8 +34,13 @@ enforce = false
 # use_billing = true            # fold Brev's billed compute+storage per user into the ledger
 # billing_since = "2020-01-01T00:00:00Z"   # start of the billed window
 # state_file = "watchdog_state.json"   # ledger; delete an account's entry to reset it
+# per_instance_max_usd = 50.0   # cap per single instance; it is deleted when its own spend reaches this
 # [credits.accounts]
 # "alice@example.com" = 50.0
+
+# Per-profile overrides (used with --profile NAME / BREV_PROFILE)
+# [profiles.hcis.credits]
+# per_instance_max_usd = 50.0
 
 [history]                       # usage data in SQLite (not written with --dry-run)
 enabled = true
@@ -49,11 +54,11 @@ enabled = false
 # low_percent = 80              # {flag} = LOW from this % used, OVER BUDGET at 100%
 # Templates (str.format). Placeholders:
 #   template:                {date} {lines}
-#   line_template:           {account} {spent} {limit} {left} {percent_used} {flag}
+#   line_template:           {account} {spent} {limit} {left} {percent_used} {flag} {bar}
 #   unlimited_line_template: {account} {spent}
-# template = "**Nvidia Brev credits left** ({date})\n{lines}"
-# line_template = "{flag}{account}: ${left:,.2f} left of ${limit:,.2f} (spent ${spent:,.2f}, {percent_used:.0f}%)"
-# unlimited_line_template = "{account}: spent ${spent:,.2f} (no limit)"
+# template = "## 💳 Nvidia Brev credits left\n-# {date}\n{lines}"
+# line_template = "{flag}**{account}**\n> {bar} **{percent_used:.0f}%** · ${left:,.2f} left of ${limit:,.2f} · spent ${spent:,.2f}"
+# unlimited_line_template = "**{account}**\n> spent ${spent:,.2f} · no limit"
 
 [launchable]                    # delete instances not created from this launchable
 # ids = ["<launchable-id>"]     # empty = check off
@@ -90,6 +95,7 @@ type = "log"
 # type = "webhook"
 # url = "https://discord.com/api/webhooks/ID/TOKEN"
 # payload_key = "content"       # Discord expects "content"
+# markdown = true               # formatted alerts (headings, quotes) instead of plain text
 
 # [alerts.notify]
 # type = "command"

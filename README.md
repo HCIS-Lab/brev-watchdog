@@ -234,6 +234,8 @@ Three rules. Rules 1 and 2 are checked every poll before probing; rule 3 runs on
 | `enforce` | `false` | Master switch for deletion. |
 | `credits.default_max_usd` | unset | Budget for every account without its own entry. Unset = unlimited. |
 | `credits.accounts` | `{}` | Per-account limits, e.g. `"alice@example.com" = 50.0`. |
+| `credits.per_instance_max_usd` | unset | Cap on one instance's own spend (billed, else estimated). An instance reaching it is deleted. Unset = off. |
+| `profiles.<name>.credits` | `{}` | Overrides of `[credits]` keys when running with `--profile <name>`, e.g. `[profiles.hcis.credits]` `per_instance_max_usd = 50.0`. |
 | `credits.use_billing` | `true` | Use billed usage per user as the source of truth. If the call fails, estimates alone are used for that poll. |
 | `credits.billing_since` | `2020-01-01T00:00:00Z` | Start of the billed window (budget is lifetime). |
 | `credits.exempt` | `[]` | Accounts never deleted (any rule). Instance names in `ignore` are also never deleted. |
@@ -271,27 +273,53 @@ Templates are `str.format` strings in the config (checked at startup):
 
 | Key | Placeholders | Default |
 | --- | --- | --- |
-| `template` | `{date}` `{lines}` | `**Nvidia Brev credits left** ({date})\n{lines}` |
-| `line_template` | `{account}` `{spent}` `{limit}` `{left}` `{percent_used}` `{flag}` | `{flag}{account}: ${left:,.2f} left of ${limit:,.2f} (spent ${spent:,.2f}, {percent_used:.0f}%)` |
-| `unlimited_line_template` | `{account}` `{spent}` | `{account}: spent ${spent:,.2f} (no limit)` |
+| `template` | `{date}` `{lines}` | `## 💳 Nvidia Brev credits left\n-# {date}\n{lines}` |
+| `line_template` | `{account}` `{spent}` `{limit}` `{left}` `{percent_used}` `{flag}` `{bar}` | `{flag}**{account}**\n> {bar} **{percent_used:.0f}%** · ${left:,.2f} left of ${limit:,.2f} · spent ${spent:,.2f}` |
+| `unlimited_line_template` | `{account}` `{spent}` | `**{account}**\n> spent ${spent:,.2f} · no limit` |
 
-Example Discord message:
+`{bar}` is a 10-block progress bar of the % used. Accounts with only a per-instance cap (`credits.per_instance_max_usd`, no account limit) get a built-in line showing their highest instance against the cap.
+
+Example Discord message (account limits, then per-instance cap):
 
 ```text
-**Nvidia Brev credits left** (2026-11-30)
-🚨 OVER BUDGET zed@example.com: $0.00 left of $10.00 (spent $11.00, 110%)
-⚠ LOW bob@example.com: $15.00 left of $100.00 (spent $85.00, 85%)
-alice@example.com: $37.50 left of $50.00 (spent $12.50, 25%)
+## 💳 Nvidia Brev credits left
+-# 2026-12-02
+🚨 OVER BUDGET **zed@example.com**
+> ██████████ **110%** · $0.00 left of $10.00 · spent $11.00
+⚠ LOW **bob@example.com**
+> █████████░ **85%** · $15.00 left of $100.00 · spent $85.00
+**alice@example.com**
+> ███░░░░░░░ **25%** · $37.50 left of $50.00 · spent $12.50
+**carol@example.com**
+> █░░░░░░░░░ **8%** · top instance $3.86 of $50.00 cap · total spent $6.97
 ```
 
 The numbers are only as good as the ledger: they track estimated compute cost of instances the watchdog has seen, not Brev invoices.
 
 ## Alert adapters
 
+With `markdown = true` (set it on the Discord adapter) alerts look like this:
+
+```text
+### ⚠ Idle Brev instance
+**`train-a100`** · org `org-x`
+> Idle for **12 min**, still running.
+> ⏳ Will be **deleted in 10 min** unless it becomes active again.
+-# cpu_percent=1.2
+```
+
+```text
+### 🗑 Instance deleted
+**`train-a100`** · org `org-x`
+> **Creator:** alice@example.com
+> **Reason:** instance train-a100 spent $50.12, per-instance limit $50.00
+> **Result:** deleted
+```
+
 | Type | Keys | Behavior |
 | --- | --- | --- |
 | `log` | none | Logs an `ALARM` line at error level. |
-| `webhook` | `url`, `payload_key` (default `text`), `headers` (optional table) | POSTs JSON `{payload_key: message}`. The console shows only the host, never the secret path. |
+| `webhook` | `url`, `payload_key` (default `text`), `markdown` (default `false`), `headers` (optional table) | POSTs JSON `{payload_key: message}`. With `markdown = true` idle and delete alerts are sent as formatted Discord markdown (see below). The console shows only the host, never the secret path. |
 | `command` | `command` | Runs the command in a shell with the alert JSON (`instance`, `org`, `idle_minutes`, `metrics`) on stdin; message in `$WATCHDOG_MESSAGE`, instance name in `$WATCHDOG_INSTANCE`. 60s timeout. |
 
 Example:
